@@ -30,9 +30,41 @@ import time
 import warnings
 import argparse
 import imageio
+from rl_agent import RLAgent
 
 # Suppress warnings for cleaner output
 warnings.filterwarnings("ignore")
+
+# --- helper: compute composite SNR in dB ---
+def compute_composite_snr_db(snr_trad_db, distance_m, rel_speed_ms,
+                             d_ref=1.0, d_min=1.0,
+                             n=2.0,            # path-loss exponent
+                             v_ref=10.0,       # reference speed (m/s)
+                             w_d=1.0, w_v=1.0, # weights for distance and speed penalties
+                             clip_min_db=-30.0, clip_max_db=40.0):
+    """
+    Returns composite SNR in dB.
+    snr_trad_db: conventional SNR in dB (float or numpy scalar)
+    distance_m: distance in meters (float)
+    rel_speed_ms: relative speed in m/s (can be negative; function uses abs)
+    Other params are tunable.
+    """
+    # sanitize inputs
+    d = max(distance_m, d_min)
+    v = abs(rel_speed_ms)
+
+    # distance penalty: 10 * n * log10(d / d_ref) scaled by w_d
+    pen_d_db = w_d * 10.0 * n * np.log10(d / d_ref)
+
+    # speed penalty: soft-log penalty, scaled by w_v
+    pen_v_db = w_v * 10.0 * np.log10(1.0 + (v / v_ref))
+
+    composite = float(snr_trad_db) - float(pen_d_db) - float(pen_v_db)
+
+    # clip to avoid extreme values
+    composite = max(min(composite, clip_max_db), clip_min_db)
+    return composite
+
 
 def get_argparser():
     """Define command line arguments for the script"""
@@ -199,14 +231,70 @@ def to_data(x):
         x = x.detach().cpu().numpy()
     return x
 
-# Generate 10 random SNR values between 0 and 20 dB
+# Generate 10 random composite SNR values
+# First generate traditional SNR, distance, and relative speed
 random.seed(42)  # For reproducibility
-snr_values = [random.uniform(0, 20) for _ in range(10)]
-print("SNR values to test:", snr_values)
+snr_trad_values = [random.uniform(0, 20) for _ in range(10)]
+distance_values = [random.uniform(1, 200) for _ in range(10)]  # 1 to 200 meters
+rel_speed_values = [random.uniform(0, 50) for _ in range(10)]  # 0 to 50 m/s (0 to 180 km/h)
+
+# Compute composite SNR values
+snr_values = []
+for i in range(10):
+    composite_snr = compute_composite_snr_db(
+        snr_trad_db=snr_trad_values[i],
+        distance_m=distance_values[i],
+        rel_speed_ms=rel_speed_values[i],
+        d_ref=1.0, d_min=1.0,
+        n=2.0, v_ref=10.0,
+        w_d=1.0, w_v=1.0,
+        clip_min_db=-30.0, clip_max_db=40.0
+    )
+    snr_values.append(composite_snr)
+
+print("Traditional SNR values to test:", snr_trad_values)
+print("Distance values (m):", [f"{d:.1f}" for d in distance_values])
+print("Relative speed values (m/s):", [f"{v:.1f}" for v in rel_speed_values])
+print("Composite SNR values to test:", [f"{s:.2f}" for s in snr_values])
+
+# Initialize RL Agent for adaptive SNR threshold selection
+print("\n=== Initializing RL Agent ===")
+rl_agent = RLAgent(
+    state_dim=3,  # (traditional SNR, distance, relative speed)
+    action_dim=10,  # 10 possible SNR threshold values (0-20 dB)
+    lr=0.001,
+    gamma=0.99,
+    epsilon_start=1.0,
+    epsilon_end=0.01,
+    epsilon_decay=0.995,
+    memory_size=10000,
+    batch_size=64,
+    target_update=10,
+    device=device
+)
+
+# Try to load pre-trained RL model if exists
+rl_model_path = './saved_model/rl_agent_snr_threshold.pkl'
+rl_agent.load_model(rl_model_path)
+
+print(f"RL Agent initialized with action space (SNR thresholds): {rl_agent.snr_thresholds}")
+print(f"Initial epsilon: {rl_agent.epsilon:.4f}\n")
 
 # Outer loop for different SNR values
 for snr_idx, snr in enumerate(snr_values):
     print(f"\n=== Testing SNR: {snr:.2f} dB ===")
+    
+    # Get current state for RL agent: (traditional SNR, distance, relative speed)
+    current_state = np.array([
+        snr_trad_values[snr_idx],
+        distance_values[snr_idx],
+        rel_speed_values[snr_idx]
+    ])
+    
+    # RL agent selects optimal SNR threshold
+    action = rl_agent.select_action(current_state, training=True)
+    rl_snr_threshold = rl_agent.get_snr_threshold(action)
+    print(f"RL Agent selected SNR threshold: {rl_snr_threshold:.2f} dB (action: {action}, epsilon: {rl_agent.epsilon:.4f})")
 
     # Load CIFAR-10 dataset
     train_set = datasets.CIFAR10('./datasets/cifar10', train=True, transform=data_tf, download=True)
@@ -336,12 +424,13 @@ for snr_idx, snr in enumerate(snr_values):
                 im = im.to(device)
                 label = label.to(device)
                 
-                # Adaptive transmission based on SNR
-                if snr < 10:
-                    # Use neural network for SNR < 10
+                # Adaptive transmission based on RL-selected SNR threshold
+                use_nn = snr < rl_snr_threshold
+                if use_nn:
+                    # Use neural network for SNR < RL threshold
                     out = mlp_encoder(im, snr)
                 else:
-                    # Copy raw image for SNR >= 10
+                    # Copy raw image for SNR >= RL threshold
                     out = im.clone()
                     out_np = out.detach().cpu().numpy()
                     out_square = np.square(out_np)
@@ -363,7 +452,7 @@ for snr_idx, snr in enumerate(snr_values):
                 psnr_aver += psnr
                 
                 # Only update encoder if using neural network
-                if snr < 10:
+                if use_nn:
                     optimizer.zero_grad()
                     loss.backward()
                     optimizer.step()
@@ -376,6 +465,14 @@ for snr_idx, snr in enumerate(snr_values):
                 num_correct = (pred == label).sum().item()
                 acc = num_correct / im.shape[0]
                 train_acc += acc
+                
+                # RL: Accumulate metrics for reward computation (will compute reward at end of epoch)
+                # Store metrics for reward computation
+                if not hasattr(rl_agent, '_epoch_acc'):
+                    rl_agent._epoch_acc = []
+                    rl_agent._epoch_psnr = []
+                rl_agent._epoch_acc.append(acc)
+                rl_agent._epoch_psnr.append(psnr)
 
                 # Save sample images periodically
                 if e % 10 == 0 and counter == 1:
@@ -398,6 +495,32 @@ for snr_idx, snr in enumerate(snr_values):
             train_acc = train_acc / counter
             train_loss = train_loss / counter
             psnr_aver = psnr_aver / counter
+            
+            # RL: Compute reward based on epoch-averaged metrics and store transition
+            if hasattr(rl_agent, '_epoch_acc') and len(rl_agent._epoch_acc) > 0:
+                avg_epoch_acc = np.mean(rl_agent._epoch_acc)
+                avg_epoch_psnr = np.mean(rl_agent._epoch_psnr)
+                
+                # Compute reward based on averaged accuracy and PSNR
+                reward = rl_agent.compute_reward(avg_epoch_acc, avg_epoch_psnr, 
+                                                 use_nn=snr < rl_snr_threshold, 
+                                                 snr_threshold=rl_snr_threshold)
+                
+                # Next state is same as current state (we're in a stationary environment per SNR value)
+                next_state = current_state.copy()
+                done = False  # Episode continues
+                
+                # Store transition
+                rl_agent.store_transition(current_state, action, reward, next_state, done)
+                
+                # Train RL agent
+                rl_loss = rl_agent.train_step()
+                if rl_loss is not None and e % 5 == 0:  # Print every 5 epochs
+                    print(f"  RL Training Loss: {rl_loss:.6f}, Reward: {reward:.4f}, Avg Acc: {avg_epoch_acc:.4f}, Avg PSNR: {avg_epoch_psnr:.4f}")
+                
+                # Clear epoch metrics
+                rl_agent._epoch_acc = []
+                rl_agent._epoch_psnr = []
 
             # Validation
             eval_loss = 0
@@ -411,12 +534,13 @@ for snr_idx, snr in enumerate(snr_values):
                     im = im.to(device)
                     label = label.to(device)
                     
-                    # Adaptive transmission based on SNR
-                    if snr < 10:
-                        # Use neural network for SNR < 10
+                    # Adaptive transmission based on RL-selected SNR threshold
+                    use_nn_eval = snr < rl_snr_threshold
+                    if use_nn_eval:
+                        # Use neural network for SNR < RL threshold
                         out = mlp_encoder(im, snr)
                     else:
-                        # Copy raw image for SNR >= 10
+                        # Copy raw image for SNR >= RL threshold
                         out = im.clone()
                         out_np = out.detach().cpu().numpy()
                         out_square = np.square(out_np)
@@ -451,8 +575,14 @@ for snr_idx, snr in enumerate(snr_values):
                          psnr_aver))
 
             # Save model and results (only if using neural network)
-            if snr < 10:
+            # Check if we used neural network in this epoch (based on RL threshold)
+            use_nn_for_saving = snr < rl_snr_threshold
+            if use_nn_for_saving:
                 torch.save(mlp_encoder.state_dict(), ('saved_model/CIFAR_encoder_%f_snr_%.2f.pkl' % (compression_rate, snr)))
+            
+            # Save RL agent periodically
+            if (e + 1) % 5 == 0:
+                rl_agent.save_model(rl_model_path)
             
             # Save accuracy and PSNR results with SNR in filename
             file = ('./results/MLP_sem_CIFAR/acc_semantic_combining_%.2f_snr_%.2f.csv' % (
@@ -466,10 +596,19 @@ for snr_idx, snr in enumerate(snr_values):
             data = pd.DataFrame(eval_psnr)
             data.to_csv(file, index=False)
             # save the recovered image (only if using neural network)
-            if snr < 10 and out is not None:
+            # Check if we used neural network in this epoch (based on RL threshold)
+            use_nn_for_saving = snr < rl_snr_threshold
+            if use_nn_for_saving and out is not None:
                 for ii in range(min(len(out), 10)):  # Save only first 10 images to avoid too many files
                     pil_img = Image.fromarray(np.uint8(out[ii].detach().cpu().numpy().transpose(1, 2, 0) * 255))
                     pil_img.save(
                         "./image_recover_combing/cifar10/cifar_train_%d_%f_snr_%.2f.jpg" % (ii, compression_rate, snr))
 
-print("All experiments completed!")
+# Save final RL agent model
+rl_agent.save_model(rl_model_path)
+print("\n=== RL Agent Training Summary ===")
+print(f"Final epsilon: {rl_agent.epsilon:.4f}")
+print(f"Total experiences in buffer: {len(rl_agent.memory)}")
+print(f"Final SNR thresholds: {rl_agent.snr_thresholds}")
+
+print("\nAll experiments completed!")

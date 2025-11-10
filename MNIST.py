@@ -18,6 +18,36 @@ import random
 # Define the raw dimension of the MNIST image (28x28)
 raw_dim = 28 * 28
 
+# --- helper: compute composite SNR in dB ---
+def compute_composite_snr_db(snr_trad_db, distance_m, rel_speed_ms,
+                             d_ref=1.0, d_min=1.0,
+                             n=2.0,            # path-loss exponent
+                             v_ref=10.0,       # reference speed (m/s)
+                             w_d=1.0, w_v=1.0, # weights for distance and speed penalties
+                             clip_min_db=-30.0, clip_max_db=40.0):
+    """
+    Returns composite SNR in dB.
+    snr_trad_db: conventional SNR in dB (float or numpy scalar)
+    distance_m: distance in meters (float)
+    rel_speed_ms: relative speed in m/s (can be negative; function uses abs)
+    Other params are tunable.
+    """
+    # sanitize inputs
+    d = max(distance_m, d_min)
+    v = abs(rel_speed_ms)
+
+    # distance penalty: 10 * n * log10(d / d_ref) scaled by w_d
+    pen_d_db = w_d * 10.0 * n * np.log10(d / d_ref)
+
+    # speed penalty: soft-log penalty, scaled by w_v
+    pen_v_db = w_v * 10.0 * np.log10(1.0 + (v / v_ref))
+
+    composite = float(snr_trad_db) - float(pen_d_db) - float(pen_v_db)
+
+    # clip to avoid extreme values
+    composite = max(min(composite, clip_max_db), clip_min_db)
+    return composite
+
 # Function to normalize and flatten image data
 def data_transform(x):
     x = np.array(x, dtype='float32') / 255  # Normalize to [0, 1]
@@ -40,10 +70,31 @@ testset = mnist.MNIST('./datasets/mnist', train=False, transform=data_transform,
 train_data = DataLoader(trainset, batch_size=64, shuffle=True)
 test_data = DataLoader(testset, batch_size=128, shuffle=False)
 
-# Generate 10 random SNR values between 0 and 20 dB
+# Generate 10 random composite SNR values
+# First generate traditional SNR, distance, and relative speed
 random.seed(42)  # For reproducibility
-snr_values = [random.uniform(0, 20) for _ in range(10)]
-print("SNR values to test:", snr_values)
+snr_trad_values = [random.uniform(0, 20) for _ in range(10)]
+distance_values = [random.uniform(1, 200) for _ in range(10)]  # 1 to 200 meters
+rel_speed_values = [random.uniform(0, 50) for _ in range(10)]  # 0 to 50 m/s (0 to 180 km/h)
+
+# Compute composite SNR values
+snr_values = []
+for i in range(10):
+    composite_snr = compute_composite_snr_db(
+        snr_trad_db=snr_trad_values[i],
+        distance_m=distance_values[i],
+        rel_speed_ms=rel_speed_values[i],
+        d_ref=1.0, d_min=1.0,
+        n=2.0, v_ref=10.0,
+        w_d=1.0, w_v=1.0,
+        clip_min_db=-30.0, clip_max_db=40.0
+    )
+    snr_values.append(composite_snr)
+
+print("Traditional SNR values to test:", snr_trad_values)
+print("Distance values (m):", [f"{d:.1f}" for d in distance_values])
+print("Relative speed values (m/s):", [f"{v:.1f}" for v in rel_speed_values])
+print("Composite SNR values to test:", [f"{s:.2f}" for s in snr_values])
 
 # Outer loop for different SNR values
 for snr_idx, snr in enumerate(snr_values):
